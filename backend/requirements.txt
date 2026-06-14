@@ -1,0 +1,12 @@
+fastapi==0.133.1
+uvicorn==0.41.0
+sqlalchemy==2.0.47
+psycopg2-binary==2.9.11
+passlib==1.7.4
+python-multipart==0.0.22
+Pillow==12.1.1
+pytesseract==0.3.13
+reportlab==4.4.10
+pytest==7.4.0
+pytest-asyncio==0.21.1
+httpx==0.24.1

@@ -1,0 +1,2398 @@
+================================================================================
+AGRICAPITAL_CONNECT_V1 :: FULL SYSTEM RAW EXPORT [MARCH_2026]
+TARGET: SYSTEM DIAGNOSTICS, ARCHITECTURE REVIEW, & SECURITY AUDIT
+================================================================================
+
+--------------------------------------------------------------------------------
+0. SYSTEM TOPOLOGY & DOMAIN BOUNDARIES
+--------------------------------------------------------------------------------
+Core Purpose: Geographic matching of agricultural land with automated partial leasing state management and synchronous legal draft generation.
+
+[IN-SCOPE BOUNDARIES]
+- User Role Orchestration (Farmer, Landowner, Investor).
+- Geographic Distance Ordering (Haversine formula on GeoJSON centroids).
+- Concurrent partial lease state reduction (`lands.acreage` - SUM(`lease_applications.assigned_acreage`)).
+- Synchronous PDF Legal Draft Generation (ReportLab).
+- Unverified OCR Service Pipeline (stubbed).
+
+[OUT-OF-SCOPE / EXPLICIT NON-GUARANTEES]
+- Financial Ledger & Payment Gateways: No fiat transactions occur on-platform. `offered_price_per_year` is tracked purely as metadata for the legal PDF. No escrow.
+- Identity Verification: The system verifies possession of a phone number/email via OTP. It does NOT verify real-world identity (KYC/Aadhar integration missing).
+- Transactional Uploads: File system updates are NOT atomic with DB updates.
+- Rate Limiting & Gateway Auth: No JWT verification middleware. Backend relies on client-provided `user_id`.
+
+--------------------------------------------------------------------------------
+1. PERSISTENCE LAYER: RAW DDL & SCHEMA VULNERABILITIES
+--------------------------------------------------------------------------------
+-- RAW POSTGRESQL SCHEMA DUMP
+CREATE TABLE users (
+    id SERIAL PRIMARY KEY,
+    username VARCHAR(50) UNIQUE NOT NULL,
+    email VARCHAR(255) UNIQUE NOT NULL,
+    password VARCHAR(255) NOT NULL, -- ALGO: PBKDF2_SHA256
+    first_name VARCHAR(100),
+    last_name VARCHAR(100),
+    phone_number VARCHAR(20),
+    roles TEXT, 
+    -- VULNERABILITY: Stored as CSV string ("farmer,investor") instead of ENUM array or junction table.
+    -- Makes role-based SQL queries rely on `LIKE '%farmer%'` which breaks index scans.
+    is_verified BOOLEAN DEFAULT FALSE,
+    otp_code VARCHAR(6),
+    otp_expires_at TIMESTAMP,
+    failed_login_attempts INTEGER DEFAULT 0,
+    last_failed_login_at TIMESTAMP,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    name VARCHAR(255),
+    role VARCHAR(100) -- Legacy field, overlapping with `roles` TEXT.
+);
+CREATE UNIQUE INDEX ix_users_username ON users (username);
+CREATE UNIQUE INDEX ix_users_email ON users (email);
+CREATE INDEX ix_users_phone_number ON users (phone_number);
+
+CREATE TABLE lands (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    location_name VARCHAR(500) NOT NULL,
+    acreage DOUBLE PRECISION NOT NULL, 
+    -- VULNERABILITY: Missing `CHECK (acreage > 0)`. Application layer validates this, but DB allows manual insertion of negative acreage.
+    crop_type VARCHAR(100) NOT NULL,
+    other_crop VARCHAR(255),
+    polygon_geojson TEXT NOT NULL, 
+    -- VULNERABILITY: PostGIS is omitted. Coordinates stored as raw JSON string. DB cannot enforce spatial integrity.
+    document_path VARCHAR(1000) NOT NULL,
+    verification_status VARCHAR(50) NOT NULL DEFAULT 'dummy_verified',
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX ix_lands_user_id ON lands (user_id);
+
+CREATE TABLE lease_posts (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    land_id INTEGER NOT NULL REFERENCES lands(id) ON DELETE CASCADE,
+    yield_details VARCHAR(600) NOT NULL,
+    crops_per_year INTEGER NOT NULL,
+    requirement_details VARCHAR(600) NOT NULL,
+    price_per_year DOUBLE PRECISION,
+    assigned_acreage DOUBLE PRECISION DEFAULT 0.0,
+    description VARCHAR(2000),
+    status VARCHAR(50) NOT NULL DEFAULT 'open', 
+    -- VULNERABILITY: Missing ENUM type. Valid states: 'open', 'partially_assigned', 'fully_assigned'.
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX ix_lease_posts_status_updated_at ON lease_posts (status, updated_at);
+
+CREATE TABLE lease_applications (
+    id SERIAL PRIMARY KEY,
+    lease_post_id INTEGER NOT NULL REFERENCES lease_posts(id) ON DELETE CASCADE,
+    farmer_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    applicant_name VARCHAR(200) NOT NULL,
+    applicant_phone VARCHAR(20) NOT NULL,
+    applicant_email VARCHAR(255) NOT NULL,
+    message VARCHAR(2000) NOT NULL,
+    offered_price_per_year DOUBLE PRECISION,
+    assigned_acreage DOUBLE PRECISION,
+    status VARCHAR(50) NOT NULL DEFAULT 'submitted', -- Valid states: 'submitted', 'accepted'
+    reviewed_at TIMESTAMP,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX ix_lease_applications_farmer_post ON lease_applications (farmer_user_id, lease_post_id);
+
+--------------------------------------------------------------------------------
+2. APPLICATION STATE MACHINES & CONCURRENCY
+--------------------------------------------------------------------------------
+[Lease Allocation Matrix]
+TRIGGER                 | PRE-STATE           | CONDITION               | POST-STATE
+------------------------|---------------------|-------------------------|--------------------------
+Create Post             | N/A                 | N/A                     | lease_post.status = 'open'
+Accept Application      | 'open'              | assigned < land.acreage | lease_post.status = 'partially_assigned'
+Accept Application      | 'open'              | assigned == land.acreage| lease_post.status = 'fully_assigned'
+Accept Application      | 'partially_assigned'| assigned < land.acreage | lease_post.status = 'partially_assigned'
+Accept Application      | 'partially_assigned'| assigned == land.acreage| lease_post.status = 'fully_assigned'
+
+Critical System Boundary: Concurrency vulnerability observed in acreage assignment.
+State Mutation Logic:
+    remaining = land.acreage - post.assigned_acreage
+    assigned = normalize_assigned_acreage(payload.assigned_acreage, remaining)
+    post.assigned_acreage += assigned
+    if remaining_acreage <= 0: post.status = 'fully_assigned'
+
+Failure Mode (Race Condition): No row-level lock (`WITH FOR UPDATE`) on `LeasePost`. Concurrent POST requests for the same post_id will read stale `assigned_acreage`, resulting in `post.assigned_acreage` exceeding `land.acreage`. Application-level check is bypassed by dirty DB reads.
+
+--------------------------------------------------------------------------------
+3. DATA MUTATION FAILURES & ORPHANED STATE
+--------------------------------------------------------------------------------
+[3.1] File System Desync
+Action Sequence for Land Registration:
+    1. `document_path = await store_document(verification_document)` -> WRITES TO DISK
+    2. `db.add(land)` -> ADDS TO SESSION
+    3. `db.commit()` -> ATTEMPTS DB WRITE
+Failure: If Step 3 fails (e.g., DB constraint violation), FastAPI throws 500/422.
+Orphan Event: Step 1 is not reversed. The PDF remains on the server disk forever. No CRON job exists to garbage collect unlinked UUID files in `/uploads/land_documents/`.
+
+[3.2] Float Precision Drift
+System heavily relies on: `remaining_acreage = float(land.acreage) - float(post.assigned_acreage)`
+PostgreSQL `DOUBLE PRECISION` causes drift: `12.5 - 2.1 = 10.399999999999999`.
+Hack applied in code:
+    `if assigned_acreage > remaining_acreage + 1e-9:`
+This bypasses false-positive over-assignment blocks but allows microscopic state drift in the DB over thousands of transactions.
+
+[3.3] Indefinite 'Submitted' State
+When `lease_post.status` reaches `fully_assigned`, all other `lease_applications` for that post remain in `status = 'submitted'`.
+No cleanup routine transitions them to 'rejected' or 'expired'. They clutter the DB and user UI permanently.
+
+--------------------------------------------------------------------------------
+4. SOURCE CODE DUMP: INTERNAL MECHANICS & LOGIC
+--------------------------------------------------------------------------------
+--- FILE: agriCapital_Connect\backend\api\auth.py ---
+from datetime import datetime, timedelta
+import re
+import secrets
+from fastapi import APIRouter, Depends, HTTPException, status
+from passlib.context import CryptContext
+from pydantic import BaseModel
+from sqlalchemy.orm import Session
+
+from config import (
+    MAX_FAILED_LOGINS_BEFORE_FORGOT_SUGGESTION,
+    OTP_EXPIRY_MINUTES,
+    PASSWORD_MIN_LENGTH,
+)
+from database.connection import SessionLocal
+from models.user import User
+
+router = APIRouter(prefix="/auth", tags=["auth"])
+
+pwd_context = CryptContext(schemes=["pbkdf2_sha256"], deprecated="auto")
+
+EMAIL_REGEX = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+PHONE_REGEX = re.compile(r"^[0-9+\-\s]{8,20}$")
+OTP_REGEX = re.compile(r"^\d{6}$")
+
+ROLE_ALIASES = {
+    "farmer": "farmer",
+    "landowner": "landowner",
+    "land owner": "landowner",
+    "investor": "investor",
+    # Backward-compatible aliases mapped to investor.
+    "regular user": "investor",
+    "regular_user": "investor",
+    "land buyer": "investor",
+    "landbuyer": "investor",
+    "buyer": "investor",
+}
+
+
+class RegisterOtpRequest(BaseModel):
+    username: str
+    first_name: str
+    last_name: str
+    phone_number: str
+    email: str
+    password: str
+    roles: list[str]
+
+
+class VerifyOtpRequest(BaseModel):
+    email: str
+    otp: str
+
+
+class LoginRequest(BaseModel):
+    identifier: str
+    password: str
+
+
+class ForgotPasswordOtpRequest(BaseModel):
+    identifier: str
+
+
+class ForgotPasswordResetRequest(BaseModel):
+    identifier: str
+    otp: str
+    new_password: str
+
+
+class ProfileUpdateRequest(BaseModel):
+    user_id: int
+    username: str
+    first_name: str
+    last_name: str
+    phone_number: str
+
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def normalize_text(field_name: str, value: str, min_len: int, max_len: int) -> str:
+    cleaned = value.strip()
+    if len(cleaned) < min_len or len(cleaned) > max_len:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"{field_name} must be between {min_len} and {max_len} characters.",
+        )
+    return cleaned
+
+
+def normalize_email(email: str) -> str:
+    cleaned = email.strip().lower()
+    if not EMAIL_REGEX.match(cleaned):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Enter a valid email address.",
+        )
+    return cleaned
+
+
+def normalize_phone(phone_number: str) -> str:
+    raw = phone_number.strip()
+    if not PHONE_REGEX.match(raw):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Phone number can only contain digits, spaces, '+' and '-'.",
+        )
+
+    condensed = raw.replace(" ", "").replace("-", "")
+    if condensed.count("+") > 1 or ("+" in condensed and not condensed.startswith("+")):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Enter a valid phone number.",
+        )
+
+    if condensed.startswith("+"):
+        digits = condensed[1:]
+        normalized = f"+{digits}"
+    else:
+        digits = condensed
+        normalized = digits
+
+    if not digits.isdigit() or len(digits) < 8 or len(digits) > 15:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Enter a valid phone number.",
+        )
+
+    return normalized
+
+
+def normalize_password(password: str) -> str:
+    if len(password) < PASSWORD_MIN_LENGTH:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Password must be at least {PASSWORD_MIN_LENGTH} characters.",
+        )
+    if len(password) > 128:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Password must be at most 128 characters.",
+        )
+    return password
+
+
+def normalize_roles(raw_roles: list[str]) -> list[str]:
+    if not raw_roles:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Select at least one role.",
+        )
+
+    normalized_roles: list[str] = []
+    for role in raw_roles:
+        cleaned = " ".join(role.strip().lower().replace("-", " ").replace("_", " ").split())
+        normalized = ROLE_ALIASES.get(cleaned)
+        if normalized is None:
+            allowed_roles = ", ".join(sorted(set(ROLE_ALIASES.values())))
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Invalid role '{role}'. Allowed roles: {allowed_roles}.",
+            )
+        if normalized not in normalized_roles:
+            normalized_roles.append(normalized)
+    return normalized_roles
+
+
+def apply_registration_role_rules(roles: list[str]) -> list[str]:
+    has_operational_role = "farmer" in roles or "landowner" in roles
+    if has_operational_role and "investor" not in roles:
+        roles.append("investor")
+    return roles
+
+
+def serialize_user(user: User) -> dict:
+    return {
+        "id": user.id,
+        "username": user.username,
+        "first_name": user.first_name,
+        "last_name": user.last_name,
+        "phone_number": user.phone_number,
+        "email": user.email,
+        "roles": user.roles.split(","),
+        "is_verified": user.is_verified,
+    }
+
+
+def generate_otp() -> str:
+    return f"{secrets.randbelow(1_000_000):06d}"
+
+
+def hash_password(password: str) -> str:
+    return pwd_context.hash(password)
+
+
+def verify_password(plain_password: str, stored_password: str | None) -> tuple[bool, bool]:
+    if not stored_password:
+        return False, False
+
+    try:
+        return pwd_context.verify(plain_password, stored_password), False
+    except (TypeError, ValueError):
+        return secrets.compare_digest(plain_password, stored_password), True
+
+
+def raise_account_exists(matched_by: list[str]):
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail={
+            "error_code": "ACCOUNT_EXISTS",
+            "matched_by": matched_by,
+            "message": (
+                "You already have an account. Log in using email/phone "
+                "or use Forgot Password."
+            ),
+        },
+    )
+
+
+def raise_account_not_found():
+    raise HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail={
+            "error_code": "ACCOUNT_NOT_FOUND",
+            "message": "No account found with this email/phone number.",
+            "push_to": "register",
+        },
+    )
+
+
+def parse_identifier(identifier: str) -> tuple[str, str]:
+    cleaned = identifier.strip()
+    if not cleaned:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Email or phone number is required.",
+        )
+
+    lower_cleaned = cleaned.lower()
+    if "@" in cleaned:
+        return "email", normalize_email(lower_cleaned)
+
+    if PHONE_REGEX.match(cleaned):
+        return "phone_number", normalize_phone(cleaned)
+
+    if EMAIL_REGEX.match(lower_cleaned):
+        return "email", normalize_email(lower_cleaned)
+
+    raise HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        detail="Enter a valid email or phone number.",
+    )
+
+
+def find_user_by_identifier(db: Session, identifier: str) -> tuple[User | None, str, str]:
+    field_name, normalized_value = parse_identifier(identifier)
+    if field_name == "email":
+        user = db.query(User).filter(User.email == normalized_value).first()
+    else:
+        user = db.query(User).filter(User.phone_number == normalized_value).first()
+    return user, field_name, normalized_value
+
+
+@router.post("/register/request-otp")
+def request_registration_otp(payload: RegisterOtpRequest, db: Session = Depends(get_db)):
+    username = normalize_text("Username", payload.username, 3, 50)
+    first_name = normalize_text("First name", payload.first_name, 1, 100)
+    last_name = normalize_text("Last name", payload.last_name, 1, 100)
+    phone_number = normalize_phone(payload.phone_number)
+    email = normalize_email(payload.email)
+    password = normalize_password(payload.password)
+    roles = apply_registration_role_rules(normalize_roles(payload.roles))
+
+    existing_with_username = db.query(User).filter(User.username == username).first()
+    existing_with_email = db.query(User).filter(User.email == email).first()
+    existing_with_phone = db.query(User).filter(User.phone_number == phone_number).first()
+
+    matched_by: list[str] = []
+    if existing_with_email and existing_with_email.is_verified:
+        matched_by.append("email")
+    if existing_with_phone and existing_with_phone.is_verified:
+        matched_by.append("phone_number")
+    if matched_by:
+        raise_account_exists(matched_by)
+
+    candidate_ids = {
+        user.id for user in [existing_with_email, existing_with_phone] if user is not None
+    }
+    if len(candidate_ids) > 1:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "Email and phone number belong to different accounts. "
+                "Use login/forgot password instead."
+            ),
+        )
+
+    existing_user = existing_with_email or existing_with_phone
+    if existing_with_username and (
+        existing_user is None or existing_with_username.id != existing_user.id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Username is already in use.",
+        )
+
+    otp_code = generate_otp()
+    otp_expires_at = datetime.utcnow() + timedelta(minutes=OTP_EXPIRY_MINUTES)
+
+    user = existing_user or User(email=email)
+    user.username = username
+    user.first_name = first_name
+    user.last_name = last_name
+    user.phone_number = phone_number
+    user.email = email
+    user.roles = ",".join(roles)
+    user.name = f"{first_name} {last_name}".strip()
+    user.password = hash_password(password)
+    user.role = roles[0]
+    user.is_verified = False
+    user.otp_code = otp_code
+    user.otp_expires_at = otp_expires_at
+    user.failed_login_attempts = 0
+    user.last_failed_login_at = None
+
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+
+    return {
+        "message": "OTP generated. Verify your account to complete registration.",
+        "email": user.email,
+        "expires_in_minutes": OTP_EXPIRY_MINUTES,
+        "otp": otp_code,
+        "user": serialize_user(user),
+    }
+
+
+@router.post("/register/verify-otp")
+def verify_registration_otp(payload: VerifyOtpRequest, db: Session = Depends(get_db)):
+    email = normalize_email(payload.email)
+    otp = payload.otp.strip()
+
+    if not OTP_REGEX.match(otp):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="OTP should be exactly 6 digits.",
+        )
+
+    user = db.query(User).filter(User.email == email).first()
+    if not user:
+        raise_account_not_found()
+
+    if user.is_verified:
+        return {"message": "Account is already verified.", "user": serialize_user(user)}
+
+    if not user.otp_code or user.otp_expires_at is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No active OTP found. Request a new OTP.",
+        )
+
+    if datetime.utcnow() > user.otp_expires_at:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="OTP has expired. Request a new OTP.",
+        )
+
+    if otp != user.otp_code:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid OTP.",
+        )
+
+    user.is_verified = True
+    user.otp_code = None
+    user.otp_expires_at = None
+    db.commit()
+    db.refresh(user)
+
+    return {"message": "Account verified successfully.", "user": serialize_user(user)}
+
+
+@router.post("/login")
+def login_with_password(payload: LoginRequest, db: Session = Depends(get_db)):
+    password = normalize_text("Password", payload.password, 1, 128)
+    user, _, _ = find_user_by_identifier(db, payload.identifier)
+
+    if not user:
+        raise_account_not_found()
+
+    if not user.is_verified:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error_code": "ACCOUNT_NOT_VERIFIED",
+                "message": "Account is not verified. Complete OTP verification first.",
+            },
+        )
+
+    is_valid, used_plain_legacy_password = verify_password(password, user.password)
+    if not is_valid:
+        user.failed_login_attempts = (user.failed_login_attempts or 0) + 1
+        user.last_failed_login_at = datetime.utcnow()
+        db.commit()
+
+        suggest_forgot_password = (
+            user.failed_login_attempts >= MAX_FAILED_LOGINS_BEFORE_FORGOT_SUGGESTION
+        )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={
+                "error_code": "INVALID_PASSWORD",
+                "message": "Wrong password.",
+                "failed_attempts": user.failed_login_attempts,
+                "suggest_forgot_password": suggest_forgot_password,
+            },
+        )
+
+    if used_plain_legacy_password:
+        user.password = hash_password(password)
+
+    user.failed_login_attempts = 0
+    user.last_failed_login_at = None
+    db.commit()
+    db.refresh(user)
+
+    return {"message": "Login successful.", "user": serialize_user(user)}
+
+
+@router.post("/forgot-password/request-otp")
+def request_forgot_password_otp(payload: ForgotPasswordOtpRequest, db: Session = Depends(get_db)):
+    user, field_name, normalized_identifier = find_user_by_identifier(db, payload.identifier)
+    if not user:
+        raise_account_not_found()
+
+    if not user.is_verified:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error_code": "ACCOUNT_NOT_VERIFIED",
+                "message": "Account is not verified. Complete registration OTP first.",
+            },
+        )
+
+    user.otp_code = generate_otp()
+    user.otp_expires_at = datetime.utcnow() + timedelta(minutes=OTP_EXPIRY_MINUTES)
+    db.commit()
+    db.refresh(user)
+
+    return {
+        "message": "OTP generated for password reset.",
+        "identifier_type": field_name,
+        "identifier": normalized_identifier,
+        "expires_in_minutes": OTP_EXPIRY_MINUTES,
+        "otp": user.otp_code,
+    }
+
+
+@router.post("/forgot-password/reset")
+def reset_password(payload: ForgotPasswordResetRequest, db: Session = Depends(get_db)):
+    otp = payload.otp.strip()
+    new_password = normalize_password(payload.new_password)
+    user, _, _ = find_user_by_identifier(db, payload.identifier)
+
+    if not user:
+        raise_account_not_found()
+
+    if not OTP_REGEX.match(otp):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="OTP should be exactly 6 digits.",
+        )
+
+    if not user.otp_code or user.otp_expires_at is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No active OTP found. Request a new OTP.",
+        )
+
+    if datetime.utcnow() > user.otp_expires_at:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="OTP has expired. Request a new OTP.",
+        )
+
+    if otp != user.otp_code:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid OTP.",
+        )
+
+    user.password = hash_password(new_password)
+    user.otp_code = None
+    user.otp_expires_at = None
+    user.failed_login_attempts = 0
+    user.last_failed_login_at = None
+    db.commit()
+    db.refresh(user)
+
+    return {"message": "Password changed successfully. Please login."}
+
+
+@router.put("/profile")
+def update_profile(payload: ProfileUpdateRequest, db: Session = Depends(get_db)):
+    user = db.query(User).filter(User.id == payload.user_id).first()
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User not found.",
+        )
+
+    username = normalize_text("Username", payload.username, 3, 50)
+    first_name = normalize_text("First name", payload.first_name, 1, 100)
+    last_name = normalize_text("Last name", payload.last_name, 1, 100)
+    phone_number = normalize_phone(payload.phone_number)
+
+    existing_with_username = (
+        db.query(User)
+        .filter(User.username == username, User.id != user.id)
+        .first()
+    )
+    if existing_with_username is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Username is already in use.",
+        )
+
+    existing_with_phone = (
+        db.query(User)
+        .filter(User.phone_number == phone_number, User.id != user.id)
+        .first()
+    )
+    if existing_with_phone is not None and existing_with_phone.is_verified:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Phone number is already linked to another account.",
+        )
+
+    user.username = username
+    user.first_name = first_name
+    user.last_name = last_name
+    user.phone_number = phone_number
+    user.name = f"{first_name} {last_name}".strip()
+
+    db.commit()
+    db.refresh(user)
+
+    return {"message": "Profile updated successfully.", "user": serialize_user(user)}
+
+
+================================================================================
+
+--- FILE: agriCapital_Connect\backend\api\lands.py ---
+from datetime import datetime
+import json
+from pathlib import Path
+import uuid
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from sqlalchemy.orm import Session
+
+from api.auth import verify_password
+from database.connection import SessionLocal
+from models.land import Land
+from models.user import User
+
+router = APIRouter(prefix="/lands", tags=["lands"])
+
+UPLOAD_DIR = Path(__file__).resolve().parents[1] / "uploads" / "land_documents"
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+CROP_OPTIONS = [
+    "Cereals",
+    "Millets",
+    "Pulses",
+    "Oilseeds",
+    "Sugar Crops",
+    "Fibre Crops",
+    "Plantation Crops",
+    "Spices & Condiments",
+    "Fruits",
+    "Vegetables",
+    "Medicinal Crops",
+    "Aromatic Crops",
+    "Fodder Crops",
+    "Floriculture Crops",
+    "Narcotic & Stimulant Crops",
+    "Industrial Crops",
+    "Agro-forestry Crops",
+    "Aquatic Crops",
+    "Other",
+]
+
+CROP_OPTIONS_MAP = {option.lower(): option for option in CROP_OPTIONS}
+
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def serialize_land(land: Land) -> dict:
+    return {
+        "id": land.id,
+        "user_id": land.user_id,
+        "location_name": land.location_name,
+        "acreage": land.acreage,
+        "crop_type": land.crop_type,
+        "other_crop": land.other_crop,
+        "polygon_geojson": land.polygon_geojson,
+        "document_path": land.document_path,
+        "verification_status": land.verification_status,
+        "created_at": land.created_at.isoformat() if land.created_at else None,
+        "updated_at": land.updated_at.isoformat() if land.updated_at else None,
+    }
+
+
+def ensure_landowner_user(db: Session, user_id: int) -> User:
+    user = db.query(User).filter(User.id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
+
+    if not user.is_verified:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only verified users can manage lands.",
+        )
+
+    roles = [role.strip() for role in (user.roles or "").split(",") if role.strip()]
+    if "landowner" not in roles:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only landowner users can access My Lands.",
+        )
+    return user
+
+
+def normalize_crop(crop_type: str, other_crop: str | None) -> tuple[str, str | None]:
+    normalized_crop = crop_type.strip().lower()
+    canonical_crop = CROP_OPTIONS_MAP.get(normalized_crop)
+    if not canonical_crop:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Invalid crop type selected.",
+        )
+
+    if canonical_crop == "Other":
+        if not other_crop or not other_crop.strip():
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Please enter crop name when crop type is Other.",
+            )
+        cleaned_other_crop = other_crop.strip()
+        if len(cleaned_other_crop) > 255:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Other crop name must be at most 255 characters.",
+            )
+        return canonical_crop, cleaned_other_crop
+
+    return canonical_crop, None
+
+
+def normalize_location_name(location_name: str) -> str:
+    cleaned = location_name.strip()
+    if len(cleaned) < 3:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Location is required.",
+        )
+    if len(cleaned) > 500:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Location must be at most 500 characters.",
+        )
+    return cleaned
+
+
+def normalize_acreage(acreage: float) -> float:
+    if acreage <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Acreage must be greater than 0.",
+        )
+    return acreage
+
+
+def normalize_polygon_geojson(polygon_geojson: str) -> str:
+    try:
+        payload = json.loads(polygon_geojson)
+    except json.JSONDecodeError:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Polygon data is not valid JSON.",
+        )
+
+    if not isinstance(payload, dict) or payload.get("type") != "Polygon":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Polygon must be a GeoJSON Polygon.",
+        )
+
+    coordinates = payload.get("coordinates")
+    if not isinstance(coordinates, list) or len(coordinates) == 0 or not isinstance(coordinates[0], list):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Polygon coordinates are invalid.",
+        )
+
+    ring = coordinates[0]
+    normalized_ring: list[list[float]] = []
+    for point in ring:
+        if (
+            not isinstance(point, list)
+            or len(point) != 2
+            or not isinstance(point[0], (int, float))
+            or not isinstance(point[1], (int, float))
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Each polygon point must have [longitude, latitude].",
+            )
+        normalized_ring.append([float(point[0]), float(point[1])])
+
+    if len(normalized_ring) < 3:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Polygon must have at least 3 points.",
+        )
+
+    if normalized_ring[0] != normalized_ring[-1]:
+        normalized_ring.append(normalized_ring[0])
+
+    if len(normalized_ring) < 4:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Polygon must form a closed figure.",
+        )
+
+    payload["coordinates"][0] = normalized_ring
+    return json.dumps(payload)
+
+
+async def store_document(document: UploadFile) -> str:
+    if not document.filename:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Verification document is required.",
+        )
+
+    suffix = Path(document.filename).suffix.lower()[:10]
+    if not suffix:
+        suffix = ".bin"
+    file_name = f"{uuid.uuid4().hex}{suffix}"
+    target_path = UPLOAD_DIR / file_name
+
+    content = await document.read()
+    if not content:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Uploaded document cannot be empty.",
+        )
+
+    with target_path.open("wb") as output_file:
+        output_file.write(content)
+
+    return str(target_path)
+
+
+def delete_document_if_exists(path_value: str | None):
+    if not path_value:
+        return
+    path = Path(path_value)
+    if path.exists() and path.is_file():
+        path.unlink()
+
+
+def ensure_valid_password(user: User, password: str):
+    if not password or not password.strip():
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Password is required.",
+        )
+
+    is_valid, _ = verify_password(password, user.password)
+    if not is_valid:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid password.",
+        )
+
+
+@router.get("/crop-options")
+def get_crop_options():
+    return {"crop_options": CROP_OPTIONS}
+
+
+@router.get("/user/{user_id}")
+def get_my_lands(user_id: int, db: Session = Depends(get_db)):
+    ensure_landowner_user(db, user_id)
+    lands = (
+        db.query(Land)
+        .filter(Land.user_id == user_id)
+        .order_by(Land.updated_at.desc(), Land.created_at.desc())
+        .all()
+    )
+    return {"lands": [serialize_land(land) for land in lands]}
+
+
+@router.post("/{land_id}/authorize")
+def authorize_land_action(
+    land_id: int,
+    user_id: int = Form(...),
+    password: str = Form(...),
+    db: Session = Depends(get_db),
+):
+    user = ensure_landowner_user(db, user_id)
+    land = db.query(Land).filter(Land.id == land_id).first()
+    if not land:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Land not found.")
+    if land.user_id != user_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You can only access your own land.",
+        )
+
+    ensure_valid_password(user, password)
+    return {"message": "Password verified."}
+
+
+@router.post("/")
+async def create_land(
+    user_id: int = Form(...),
+    location_name: str = Form(...),
+    acreage: float = Form(...),
+    crop_type: str = Form(...),
+    other_crop: str | None = Form(None),
+    polygon_geojson: str = Form(...),
+    verification_document: UploadFile = File(...),
+    db: Session = Depends(get_db),
+):
+    ensure_landowner_user(db, user_id)
+
+    cleaned_location_name = normalize_location_name(location_name)
+    cleaned_acreage = normalize_acreage(acreage)
+    cleaned_crop_type, cleaned_other_crop = normalize_crop(crop_type, other_crop)
+    cleaned_polygon_geojson = normalize_polygon_geojson(polygon_geojson)
+    document_path = await store_document(verification_document)
+
+    land = Land(
+        user_id=user_id,
+        location_name=cleaned_location_name,
+        acreage=cleaned_acreage,
+        crop_type=cleaned_crop_type,
+        other_crop=cleaned_other_crop,
+        polygon_geojson=cleaned_polygon_geojson,
+        document_path=document_path,
+        verification_status="dummy_verified",
+    )
+    db.add(land)
+    db.commit()
+    db.refresh(land)
+
+    return {"message": "Land added successfully.", "land": serialize_land(land)}
+
+
+@router.put("/{land_id}")
+async def update_land(
+    land_id: int,
+    user_id: int = Form(...),
+    password: str = Form(...),
+    location_name: str = Form(...),
+    acreage: float = Form(...),
+    crop_type: str = Form(...),
+    other_crop: str | None = Form(None),
+    polygon_geojson: str = Form(...),
+    verification_document: UploadFile | None = File(None),
+    db: Session = Depends(get_db),
+):
+    user = ensure_landowner_user(db, user_id)
+    land = db.query(Land).filter(Land.id == land_id).first()
+    if not land:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Land not found.")
+    if land.user_id != user_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You can only update your own land.",
+        )
+
+    ensure_valid_password(user, password)
+
+    land.location_name = normalize_location_name(location_name)
+    land.acreage = normalize_acreage(acreage)
+    land.crop_type, land.other_crop = normalize_crop(crop_type, other_crop)
+    land.polygon_geojson = normalize_polygon_geojson(polygon_geojson)
+    land.verification_status = "dummy_verified"
+    land.updated_at = datetime.utcnow()
+
+    if verification_document is not None and verification_document.filename:
+        new_document_path = await store_document(verification_document)
+        delete_document_if_exists(land.document_path)
+        land.document_path = new_document_path
+
+    db.commit()
+    db.refresh(land)
+
+    return {"message": "Land updated successfully.", "land": serialize_land(land)}
+
+
+@router.post("/{land_id}/delete")
+def delete_land(
+    land_id: int,
+    user_id: int = Form(...),
+    password: str = Form(...),
+    db: Session = Depends(get_db),
+):
+    user = ensure_landowner_user(db, user_id)
+    land = db.query(Land).filter(Land.id == land_id).first()
+    if not land:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Land not found.")
+    if land.user_id != user_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You can only delete your own land.",
+        )
+
+    ensure_valid_password(user, password)
+
+    delete_document_if_exists(land.document_path)
+    db.delete(land)
+    db.commit()
+
+    return {"message": "Land deleted successfully."}
+
+
+================================================================================
+
+--- FILE: agriCapital_Connect\backend\api\lease_applications.py ---
+from datetime import datetime
+from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel
+from sqlalchemy.orm import Session
+
+from database.connection import SessionLocal
+from models.land import Land
+from models.lease_application import LeaseApplication
+from models.lease_post import LeasePost
+from models.user import User
+
+router = APIRouter(prefix="/lease-applications", tags=["lease-applications"])
+
+
+class LeaseApplicationCreateRequest(BaseModel):
+    farmer_user_id: int
+    lease_post_id: int
+    applicant_name: str
+    applicant_phone: str
+    applicant_email: str
+    message: str
+    offered_price_per_year: float | None = None
+
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def normalize_text(field_name: str, value: str, min_len: int, max_len: int) -> str:
+    cleaned = value.strip()
+    if len(cleaned) < min_len or len(cleaned) > max_len:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"{field_name} must be between {min_len} and {max_len} characters.",
+        )
+    return cleaned
+
+
+def normalize_email(value: str) -> str:
+    cleaned = value.strip().lower()
+    if "@" not in cleaned or "." not in cleaned:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Enter a valid email address.",
+        )
+    return cleaned
+
+
+def normalize_phone(value: str) -> str:
+    cleaned = value.strip().replace(" ", "").replace("-", "")
+    if cleaned.startswith("+"):
+        digits = cleaned[1:]
+        normalized = f"+{digits}"
+    else:
+        digits = cleaned
+        normalized = digits
+
+    if not digits.isdigit() or len(digits) < 8 or len(digits) > 15:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Enter a valid phone number.",
+        )
+    return normalized
+
+
+def normalize_offered_price(value: float | None) -> float | None:
+    if value is None:
+        return None
+    if value <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Offered price per year must be greater than 0.",
+        )
+    return float(value)
+
+
+def ensure_farmer_user(db: Session, user_id: int) -> User:
+    user = db.query(User).filter(User.id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
+
+    if not user.is_verified:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only verified users can apply for leases.",
+        )
+
+    roles = [role.strip() for role in (user.roles or "").split(",") if role.strip()]
+    if "farmer" not in roles:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only farmer users can apply for leases.",
+        )
+    return user
+
+
+def serialize_application(application: LeaseApplication) -> dict:
+    return {
+        "id": application.id,
+        "lease_post_id": application.lease_post_id,
+        "farmer_user_id": application.farmer_user_id,
+        "applicant_name": application.applicant_name,
+        "applicant_phone": application.applicant_phone,
+        "applicant_email": application.applicant_email,
+        "message": application.message,
+        "offered_price_per_year": application.offered_price_per_year,
+        "assigned_acreage": application.assigned_acreage,
+        "status": application.status,
+        "reviewed_at": application.reviewed_at.isoformat() if application.reviewed_at else None,
+        "created_at": application.created_at.isoformat() if application.created_at else None,
+        "updated_at": application.updated_at.isoformat() if application.updated_at else None,
+    }
+
+
+@router.post("/")
+def create_lease_application(payload: LeaseApplicationCreateRequest, db: Session = Depends(get_db)):
+    ensure_farmer_user(db, payload.farmer_user_id)
+    row = (
+        db.query(LeasePost, Land)
+        .join(Land, Land.id == LeasePost.land_id)
+        .filter(LeasePost.id == payload.lease_post_id)
+        .first()
+    )
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lease post not found.")
+    post, land = row
+
+    if post.status not in {"open", "partially_assigned"}:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="This lease post is not open for applications.",
+        )
+    remaining_acreage = float(land.acreage) - float(post.assigned_acreage or 0.0)
+    if remaining_acreage <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="No acreage remaining for this lease post.",
+        )
+
+    existing = (
+        db.query(LeaseApplication)
+        .filter(
+            LeaseApplication.lease_post_id == payload.lease_post_id,
+            LeaseApplication.farmer_user_id == payload.farmer_user_id,
+        )
+        .first()
+    )
+    if existing is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="You already applied for this lease post.",
+        )
+
+    application = LeaseApplication(
+        lease_post_id=payload.lease_post_id,
+        farmer_user_id=payload.farmer_user_id,
+        applicant_name=normalize_text("Applicant name", payload.applicant_name, 2, 200),
+        applicant_phone=normalize_phone(payload.applicant_phone),
+        applicant_email=normalize_email(payload.applicant_email),
+        message=normalize_text("Message", payload.message, 5, 2000),
+        offered_price_per_year=normalize_offered_price(payload.offered_price_per_year),
+        assigned_acreage=None,
+        status="submitted",
+        reviewed_at=None,
+        updated_at=datetime.utcnow(),
+    )
+    db.add(application)
+    db.commit()
+    db.refresh(application)
+
+    return {
+        "message": "Application submitted successfully.",
+        "application": serialize_application(application),
+    }
+
+
+================================================================================
+
+--- FILE: agriCapital_Connect\backend\api\lease_posts.py ---
+from datetime import datetime
+from io import BytesIO
+import json
+import math
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import Response
+from pydantic import BaseModel
+from sqlalchemy.orm import Session
+
+from database.connection import SessionLocal
+from models.land import Land
+from models.lease_application import LeaseApplication
+from models.lease_post import LeasePost
+from models.user import User
+
+router = APIRouter(prefix="/lease-posts", tags=["lease-posts"])
+
+ALLOWED_FEED_SORTS = {
+    "recent",
+    "acres_asc",
+    "acres_desc",
+    "price_asc",
+    "price_desc",
+    "distance",
+}
+
+
+class LeasePostCreateRequest(BaseModel):
+    user_id: int
+    land_id: int
+    yield_details: str
+    crops_per_year: int
+    requirement_details: str
+    price_per_year: float | None = None
+    description: str | None = None
+
+
+class LeasePostUpdateRequest(BaseModel):
+    user_id: int
+    land_id: int
+    yield_details: str
+    crops_per_year: int
+    requirement_details: str
+    price_per_year: float | None = None
+    description: str | None = None
+
+
+class LeaseApplicationAcceptRequest(BaseModel):
+    user_id: int
+    assigned_acreage: float
+
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def normalize_text(field_name: str, value: str, min_len: int, max_len: int) -> str:
+    cleaned = value.strip()
+    if len(cleaned) < min_len or len(cleaned) > max_len:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"{field_name} must be between {min_len} and {max_len} characters.",
+        )
+    return cleaned
+
+
+def normalize_optional_text(value: str | None, max_len: int) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > max_len:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Description must be at most {max_len} characters.",
+        )
+    return cleaned
+
+
+def normalize_crops_per_year(crops_per_year: int) -> int:
+    if crops_per_year < 1 or crops_per_year > 12:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Crops per year must be between 1 and 12.",
+        )
+    return crops_per_year
+
+
+def normalize_price_per_year(price_per_year: float | None) -> float | None:
+    if price_per_year is None:
+        return None
+    if price_per_year <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Price per year must be greater than 0.",
+        )
+    return float(price_per_year)
+
+
+def normalize_assigned_acreage(assigned_acreage: float, remaining_acreage: float) -> float:
+    if assigned_acreage <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Assigned acreage must be greater than 0.",
+        )
+    if assigned_acreage > remaining_acreage + 1e-9:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Assigned acreage cannot exceed remaining acreage ({remaining_acreage}).",
+        )
+    return float(assigned_acreage)
+
+
+def ensure_landowner_user(db: Session, user_id: int) -> User:
+    user = db.query(User).filter(User.id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
+
+    if not user.is_verified:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only verified users can post land for lease.",
+        )
+
+    roles = [role.strip() for role in (user.roles or "").split(",") if role.strip()]
+    if "landowner" not in roles:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only landowner users can access lease posts.",
+        )
+    return user
+
+
+def ensure_farmer_user(db: Session, user_id: int) -> User:
+    user = db.query(User).filter(User.id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
+
+    if not user.is_verified:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only verified users can access lease feed.",
+        )
+
+    roles = [role.strip() for role in (user.roles or "").split(",") if role.strip()]
+    if "farmer" not in roles:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only farmer users can access lease feed.",
+        )
+    return user
+
+
+def ensure_owned_land(db: Session, user_id: int, land_id: int) -> Land:
+    land = db.query(Land).filter(Land.id == land_id).first()
+    if not land:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Land not found.")
+    if land.user_id != user_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You can only use your own land.",
+        )
+    return land
+
+
+def ensure_owned_lease_post(db: Session, user_id: int, post_id: int) -> LeasePost:
+    post = db.query(LeasePost).filter(LeasePost.id == post_id).first()
+    if not post:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Lease post not found.")
+    if post.user_id != user_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You can only access your own lease posts.",
+        )
+    return post
+
+
+def parse_polygon_points(polygon_geojson: str) -> list[tuple[float, float]]:
+    try:
+        payload = json.loads(polygon_geojson)
+    except json.JSONDecodeError:
+        return []
+
+    coordinates = payload.get("coordinates")
+    if not isinstance(coordinates, list) or len(coordinates) == 0:
+        return []
+    ring = coordinates[0]
+    if not isinstance(ring, list):
+        return []
+
+    points: list[tuple[float, float]] = []
+    for point in ring:
+        if (
+            not isinstance(point, list)
+            or len(point) != 2
+            or not isinstance(point[0], (int, float))
+            or not isinstance(point[1], (int, float))
+        ):
+            continue
+        lng = float(point[0])
+        lat = float(point[1])
+        points.append((lat, lng))
+
+    if len(points) >= 2 and points[0] == points[-1]:
+        points.pop()
+    return points
+
+
+def compute_polygon_center(points: list[tuple[float, float]]) -> tuple[float, float] | None:
+    if not points:
+        return None
+    lat_total = sum(point[0] for point in points)
+    lng_total = sum(point[1] for point in points)
+    return lat_total / len(points), lng_total / len(points)
+
+
+def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    radius = 6371.0
+    lat1_rad = math.radians(lat1)
+    lng1_rad = math.radians(lng1)
+    lat2_rad = math.radians(lat2)
+    lng2_rad = math.radians(lng2)
+
+    dlat = lat2_rad - lat1_rad
+    dlng = lng2_rad - lng1_rad
+    angle = (
+        math.sin(dlat / 2) ** 2
+        + math.cos(lat1_rad) * math.cos(lat2_rad) * math.sin(dlng / 2) ** 2
+    )
+    arc = 2 * math.atan2(math.sqrt(angle), math.sqrt(1 - angle))
+    return radius * arc
+
+
+def safe_assigned_acreage(post: LeasePost) -> float:
+    assigned = float(post.assigned_acreage or 0.0)
+    if assigned < 0:
+        return 0.0
+    return assigned
+
+
+def remaining_acreage(post: LeasePost, land: Land) -> float:
+    remaining = float(land.acreage) - safe_assigned_acreage(post)
+    if remaining < 0:
+        return 0.0
+    return round(remaining, 4)
+
+
+def serialize_lease_post(post: LeasePost, land: Land) -> dict:
+    assigned = round(safe_assigned_acreage(post), 4)
+    remaining = remaining_acreage(post, land)
+    return {
+        "id": post.id,
+        "user_id": post.user_id,
+        "land_id": post.land_id,
+        "land_location_name": land.location_name,
+        "land_acreage": land.acreage,
+        "land_crop_type": land.crop_type,
+        "yield_details": post.yield_details,
+        "crops_per_year": post.crops_per_year,
+        "requirement_details": post.requirement_details,
+        "price_per_year": post.price_per_year,
+        "assigned_acreage": assigned,
+        "remaining_acreage": remaining,
+        "description": post.description,
+        "status": post.status,
+        "created_at": post.created_at.isoformat() if post.created_at else None,
+        "updated_at": post.updated_at.isoformat() if post.updated_at else None,
+    }
+
+
+def serialize_application(application: LeaseApplication, farmer: User) -> dict:
+    return {
+        "id": application.id,
+        "lease_post_id": application.lease_post_id,
+        "farmer_user_id": application.farmer_user_id,
+        "farmer_name": f"{farmer.first_name} {farmer.last_name}".strip(),
+        "farmer_phone": farmer.phone_number,
+        "farmer_email": farmer.email,
+        "applicant_name": application.applicant_name,
+        "applicant_phone": application.applicant_phone,
+        "applicant_email": application.applicant_email,
+        "message": application.message,
+        "offered_price_per_year": application.offered_price_per_year,
+        "assigned_acreage": application.assigned_acreage,
+        "status": application.status,
+        "reviewed_at": application.reviewed_at.isoformat() if application.reviewed_at else None,
+        "created_at": application.created_at.isoformat() if application.created_at else None,
+        "updated_at": application.updated_at.isoformat() if application.updated_at else None,
+    }
+
+
+def format_datetime(value: datetime | None) -> str:
+    if value is None:
+        return "N/A"
+    return value.strftime("%d %B %Y %H:%M UTC")
+
+
+def build_legal_agreement_lines(
+    *,
+    application: LeaseApplication,
+    post: LeasePost,
+    land: Land,
+    landowner: User,
+    farmer: User,
+) -> list[str]:
+    accepted_on = format_datetime(application.reviewed_at)
+    generated_on = format_datetime(datetime.utcnow())
+    assigned_acreage = application.assigned_acreage or 0.0
+
+    return [
+        "AGRICULTURAL LAND LEASE AGREEMENT",
+        "(Indian Legal Draft - AgriCapital Connect Verified)",
+        "",
+        f"This Agreement is made on {accepted_on} between the parties below.",
+        "",
+        "1. PARTIES",
+        f"1.1 Lessor (Landowner): {landowner.first_name} {landowner.last_name}",
+        f"    Contact: {landowner.phone_number} | {landowner.email}",
+        f"1.2 Lessee (Farmer): {farmer.first_name} {farmer.last_name}",
+        f"    Contact: {farmer.phone_number} | {farmer.email}",
+        "",
+        "2. LEASED LAND DETAILS",
+        f"2.1 Land ID: {land.id}",
+        f"2.2 Location: {land.location_name}",
+        f"2.3 Total Land Extent: {land.acreage} acres",
+        f"2.4 Crop Category: {land.crop_type}",
+        f"2.5 Acreage Assigned Under This Agreement: {assigned_acreage} acres",
+        "",
+        "3. COMMERCIAL AND OPERATIONAL TERMS",
+        f"3.1 Lease Post ID: {post.id}",
+        f"3.2 Estimated Yield Per Crop: {post.yield_details}",
+        f"3.3 Estimated Number of Crops Per Year: {post.crops_per_year}",
+        f"3.4 Stated Requirement/Consideration Terms: {post.requirement_details}",
+        f"3.5 Lessor Listed Price Per Year: {post.price_per_year if post.price_per_year is not None else 'Not specified'}",
+        f"3.6 Lessee Offered Price Per Year: {application.offered_price_per_year if application.offered_price_per_year is not None else 'Not specified'}",
+        "",
+        "4. APPLICATION AND ACCEPTANCE RECORD",
+        f"4.1 Application ID: {application.id}",
+        f"4.2 Application Message: {application.message}",
+        f"4.3 Accepted On: {accepted_on}",
+        "",
+        "5. LEGAL CLAUSES (INDIA)",
+        "5.1 This agreement is intended to comply with applicable Indian laws and state-level land leasing rules.",
+        "5.2 The Lessee shall use the land strictly for lawful agricultural purposes.",
+        "5.3 Rights, possession terms, irrigation, crop sharing and payment schedule shall be honoured as mutually agreed.",
+        "5.4 The parties shall comply with taxation, revenue and local authority requirements applicable in India.",
+        "5.5 Any modification shall be valid only if reduced to writing and signed by both parties.",
+        "5.6 Disputes shall first be attempted through mutual settlement; failing that, parties may seek remedies before competent courts in India.",
+        "",
+        "6. PLATFORM VERIFICATION",
+        "This document is generated and verified by AgriCapital Connect based on accepted lease application data.",
+        "This is a legal draft format and parties are advised to obtain legal vetting before execution.",
+        "",
+        "7. SIGNATURES",
+        "Lessor Signature: _____________________    Date: _____________________",
+        "Lessee Signature: _____________________    Date: _____________________",
+        "Witness 1: ____________________________    Date: _____________________",
+        "Witness 2: ____________________________    Date: _____________________",
+        "",
+        f"Generated by AgriCapital Connect on {generated_on}",
+    ]
+
+
+def build_legal_agreement_pdf(lines: list[str]) -> bytes:
+    try:
+        from reportlab.lib.pagesizes import A4
+        from reportlab.pdfgen import canvas
+    except ModuleNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="PDF generator is not installed. Install reportlab in backend environment.",
+        ) from exc
+
+    output = BytesIO()
+    pdf = canvas.Canvas(output, pagesize=A4)
+    width, height = A4
+    left_margin = 48
+    top_margin = height - 48
+    line_height = 14
+    y = top_margin
+
+    pdf.setTitle("AgriCapital_Lease_Agreement")
+    pdf.setAuthor("AgriCapital Connect")
+    pdf.setSubject("Indian Agricultural Lease Agreement")
+
+    for line in lines:
+        if y < 56:
+            pdf.showPage()
+            y = top_margin
+        if line.startswith("AGRICULTURAL LAND LEASE AGREEMENT"):
+            pdf.setFont("Helvetica-Bold", 13)
+        elif line.startswith("(") or line.startswith("This Agreement"):
+            pdf.setFont("Helvetica", 10)
+        elif len(line) > 0 and line[0].isdigit() and line[1:2] == ".":
+            pdf.setFont("Helvetica-Bold", 10)
+        else:
+            pdf.setFont("Helvetica", 10)
+
+        pdf.drawString(left_margin, y, line[:160])
+        y -= line_height
+
+    if y < 120:
+        pdf.showPage()
+        y = top_margin
+    pdf.setFont("Helvetica-Bold", 10)
+    pdf.drawString(left_margin, y - 10, "VERIFIED BY AGRICAPITAL CONNECT")
+    pdf.setFont("Helvetica", 9)
+    pdf.drawString(left_margin, y - 26, "System Verification ID: AGC-LEASE-AUTO")
+    pdf.save()
+    return output.getvalue()
+
+
+@router.get("/user/{user_id}")
+def get_user_lease_posts(user_id: int, db: Session = Depends(get_db)):
+    ensure_landowner_user(db, user_id)
+
+    rows = (
+        db.query(LeasePost, Land)
+        .join(Land, Land.id == LeasePost.land_id)
+        .filter(LeasePost.user_id == user_id)
+        .order_by(LeasePost.updated_at.desc(), LeasePost.created_at.desc())
+        .all()
+    )
+
+    post_ids = [post.id for post, _ in rows]
+    submitted_counts: dict[int, int] = {}
+    accepted_counts: dict[int, int] = {}
+    if post_ids:
+        applications = (
+            db.query(LeaseApplication)
+            .filter(LeaseApplication.lease_post_id.in_(post_ids))
+            .all()
+        )
+        for application in applications:
+            if application.status == "accepted":
+                accepted_counts[application.lease_post_id] = (
+                    accepted_counts.get(application.lease_post_id, 0) + 1
+                )
+            elif application.status == "submitted":
+                submitted_counts[application.lease_post_id] = (
+                    submitted_counts.get(application.lease_post_id, 0) + 1
+                )
+
+    posts = []
+    for post, land in rows:
+        serialized = serialize_lease_post(post, land)
+        serialized["submitted_applications"] = submitted_counts.get(post.id, 0)
+        serialized["accepted_applications"] = accepted_counts.get(post.id, 0)
+        posts.append(serialized)
+
+    return {"posts": posts}
+
+
+@router.get("/user/{user_id}/current-leases")
+def get_current_leases(user_id: int, db: Session = Depends(get_db)):
+    ensure_landowner_user(db, user_id)
+
+    rows = (
+        db.query(LeaseApplication, LeasePost, Land, User)
+        .join(LeasePost, LeasePost.id == LeaseApplication.lease_post_id)
+        .join(Land, Land.id == LeasePost.land_id)
+        .join(User, User.id == LeaseApplication.farmer_user_id)
+        .filter(LeasePost.user_id == user_id, LeaseApplication.status == "accepted")
+        .order_by(LeaseApplication.reviewed_at.desc(), LeaseApplication.updated_at.desc())
+        .all()
+    )
+
+    leases: list[dict] = []
+    for application, post, land, farmer in rows:
+        leases.append(
+            {
+                "application_id": application.id,
+                "post_id": post.id,
+                "land_id": land.id,
+                "land_location_name": land.location_name,
+                "land_acreage": land.acreage,
+                "land_crop_type": land.crop_type,
+                "assigned_acreage": application.assigned_acreage,
+                "price_per_year": post.price_per_year,
+                "requirement_details": post.requirement_details,
+                "farmer_user_id": farmer.id,
+                "farmer_name": f"{farmer.first_name} {farmer.last_name}".strip(),
+                "farmer_phone": farmer.phone_number,
+                "farmer_email": farmer.email,
+                "applicant_message": application.message,
+                "offered_price_per_year": application.offered_price_per_year,
+                "accepted_at": application.reviewed_at.isoformat() if application.reviewed_at else None,
+            }
+        )
+
+    return {"leases": leases}
+
+
+@router.get("/user/{user_id}/current-leases/{application_id}/agreement")
+def download_current_lease_agreement(
+    user_id: int,
+    application_id: int,
+    db: Session = Depends(get_db),
+):
+    landowner = ensure_landowner_user(db, user_id)
+
+    row = (
+        db.query(LeaseApplication, LeasePost, Land, User)
+        .join(LeasePost, LeasePost.id == LeaseApplication.lease_post_id)
+        .join(Land, Land.id == LeasePost.land_id)
+        .join(User, User.id == LeaseApplication.farmer_user_id)
+        .filter(
+            LeasePost.user_id == user_id,
+            LeaseApplication.id == application_id,
+            LeaseApplication.status == "accepted",
+        )
+        .first()
+    )
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Accepted current lease application not found.",
+        )
+
+    application, post, land, farmer = row
+    agreement_lines = build_legal_agreement_lines(
+        application=application,
+        post=post,
+        land=land,
+        landowner=landowner,
+        farmer=farmer,
+    )
+    document_pdf = build_legal_agreement_pdf(agreement_lines)
+
+    filename = f"lease_agreement_application_{application.id}.pdf"
+    headers = {"Content-Disposition": f'attachment; filename="{filename}"'}
+    return Response(content=document_pdf, media_type="application/pdf", headers=headers)
+
+
+@router.get("/farmer/{user_id}/leaseholds")
+def get_farmer_leaseholds(user_id: int, db: Session = Depends(get_db)):
+    ensure_farmer_user(db, user_id)
+
+    rows = (
+        db.query(LeaseApplication, LeasePost, Land, User)
+        .join(LeasePost, LeasePost.id == LeaseApplication.lease_post_id)
+        .join(Land, Land.id == LeasePost.land_id)
+        .join(User, User.id == LeasePost.user_id)
+        .filter(
+            LeaseApplication.farmer_user_id == user_id,
+            LeaseApplication.status == "accepted",
+        )
+        .order_by(LeaseApplication.reviewed_at.desc(), LeaseApplication.updated_at.desc())
+        .all()
+    )
+
+    leaseholds: list[dict] = []
+    for application, post, land, landowner in rows:
+        leaseholds.append(
+            {
+                "application_id": application.id,
+                "post_id": post.id,
+                "land_id": land.id,
+                "land_location_name": land.location_name,
+                "land_acreage": land.acreage,
+                "land_crop_type": land.crop_type,
+                "land_other_crop": land.other_crop,
+                "land_polygon_geojson": land.polygon_geojson,
+                "assigned_acreage": application.assigned_acreage,
+                "yield_details": post.yield_details,
+                "crops_per_year": post.crops_per_year,
+                "requirement_details": post.requirement_details,
+                "price_per_year": post.price_per_year,
+                "description": post.description,
+                "post_status": post.status,
+                "landowner_user_id": landowner.id,
+                "landowner_name": f"{landowner.first_name} {landowner.last_name}".strip(),
+                "landowner_phone": landowner.phone_number,
+                "landowner_email": landowner.email,
+                "accepted_at": application.reviewed_at.isoformat() if application.reviewed_at else None,
+            }
+        )
+
+    return {"leaseholds": leaseholds}
+
+
+@router.get("/{post_id}/applications")
+def get_post_applications(post_id: int, user_id: int, db: Session = Depends(get_db)):
+    ensure_landowner_user(db, user_id)
+    post = ensure_owned_lease_post(db, user_id, post_id)
+    land = ensure_owned_land(db, user_id, post.land_id)
+
+    rows = (
+        db.query(LeaseApplication, User)
+        .join(User, User.id == LeaseApplication.farmer_user_id)
+        .filter(LeaseApplication.lease_post_id == post_id)
+        .order_by(
+            LeaseApplication.status.asc(),
+            LeaseApplication.created_at.desc(),
+        )
+        .all()
+    )
+
+    return {
+        "post": serialize_lease_post(post, land),
+        "applications": [serialize_application(application, farmer) for application, farmer in rows],
+    }
+
+
+@router.get("/feed")
+def get_lease_feed(
+    farmer_user_id: int = Query(...),
+    search_location: str | None = Query(None),
+    sort_by: str = Query("recent"),
+    reference_lat: float | None = Query(None),
+    reference_lng: float | None = Query(None),
+    db: Session = Depends(get_db),
+):
+    ensure_farmer_user(db, farmer_user_id)
+
+    normalized_sort_by = sort_by.strip().lower()
+    if normalized_sort_by not in ALLOWED_FEED_SORTS:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Invalid sort option.",
+        )
+
+    if normalized_sort_by == "distance" and (reference_lat is None or reference_lng is None):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Distance sort requires reference latitude and longitude.",
+        )
+
+    query = (
+        db.query(LeasePost, Land, User)
+        .join(Land, Land.id == LeasePost.land_id)
+        .join(User, User.id == LeasePost.user_id)
+        .filter(LeasePost.status.in_(["open", "partially_assigned"]))
+    )
+
+    cleaned_search_location = (search_location or "").strip()
+    if cleaned_search_location:
+        query = query.filter(Land.location_name.ilike(f"%{cleaned_search_location}%"))
+
+    rows = query.all()
+    applied_post_ids = {
+        application.lease_post_id
+        for application in db.query(LeaseApplication)
+        .filter(LeaseApplication.farmer_user_id == farmer_user_id)
+        .all()
+    }
+
+    posts: list[dict] = []
+    for post, land, landowner in rows:
+        remaining = remaining_acreage(post, land)
+        if remaining <= 0:
+            continue
+
+        polygon_points = parse_polygon_points(land.polygon_geojson or "")
+        center = compute_polygon_center(polygon_points)
+
+        distance_km = None
+        if center and reference_lat is not None and reference_lng is not None:
+            distance_km = round(
+                haversine_km(reference_lat, reference_lng, center[0], center[1]),
+                2,
+            )
+
+        posts.append(
+            {
+                "id": post.id,
+                "land_id": land.id,
+                "land_location_name": land.location_name,
+                "land_acreage": land.acreage,
+                "land_crop_type": land.crop_type,
+                "land_other_crop": land.other_crop,
+                "land_polygon_geojson": land.polygon_geojson,
+                "land_center_lat": center[0] if center else None,
+                "land_center_lng": center[1] if center else None,
+                "yield_details": post.yield_details,
+                "crops_per_year": post.crops_per_year,
+                "requirement_details": post.requirement_details,
+                "price_per_year": post.price_per_year,
+                "assigned_acreage": round(safe_assigned_acreage(post), 4),
+                "remaining_acreage": remaining,
+                "description": post.description,
+                "landowner_id": landowner.id,
+                "landowner_name": f"{landowner.first_name} {landowner.last_name}".strip(),
+                "landowner_phone": landowner.phone_number,
+                "landowner_email": landowner.email,
+                "status": post.status,
+                "distance_km": distance_km,
+                "has_applied": post.id in applied_post_ids,
+                "created_at": post.created_at.isoformat() if post.created_at else None,
+                "updated_at": post.updated_at.isoformat() if post.updated_at else None,
+                "_sort_updated_at": post.updated_at or post.created_at or datetime.min,
+            }
+        )
+
+    if normalized_sort_by == "acres_asc":
+        posts.sort(key=lambda item: item["land_acreage"])
+    elif normalized_sort_by == "acres_desc":
+        posts.sort(key=lambda item: item["land_acreage"], reverse=True)
+    elif normalized_sort_by == "price_asc":
+        posts.sort(
+            key=lambda item: item["price_per_year"]
+            if item["price_per_year"] is not None
+            else float("inf")
+        )
+    elif normalized_sort_by == "price_desc":
+        posts.sort(
+            key=lambda item: item["price_per_year"]
+            if item["price_per_year"] is not None
+            else -1.0,
+            reverse=True,
+        )
+    elif normalized_sort_by == "distance":
+        posts.sort(
+            key=lambda item: item["distance_km"] if item["distance_km"] is not None else float("inf")
+        )
+    else:
+        posts.sort(key=lambda item: item["_sort_updated_at"], reverse=True)
+
+    for item in posts:
+        item.pop("_sort_updated_at", None)
+
+    return {"posts": posts}
+
+
+@router.post("/")
+def create_lease_post(payload: LeasePostCreateRequest, db: Session = Depends(get_db)):
+    ensure_landowner_user(db, payload.user_id)
+    land = ensure_owned_land(db, payload.user_id, payload.land_id)
+
+    cleaned_yield_details = normalize_text("Yield details", payload.yield_details, 3, 600)
+    cleaned_requirement_details = normalize_text(
+        "Requirement/price details", payload.requirement_details, 3, 600
+    )
+    cleaned_description = normalize_optional_text(payload.description, 2000)
+    cleaned_crops_per_year = normalize_crops_per_year(payload.crops_per_year)
+    cleaned_price_per_year = normalize_price_per_year(payload.price_per_year)
+
+    post = LeasePost(
+        user_id=payload.user_id,
+        land_id=payload.land_id,
+        yield_details=cleaned_yield_details,
+        crops_per_year=cleaned_crops_per_year,
+        requirement_details=cleaned_requirement_details,
+        price_per_year=cleaned_price_per_year,
+        assigned_acreage=0.0,
+        description=cleaned_description,
+        status="open",
+        updated_at=datetime.utcnow(),
+    )
+    db.add(post)
+    db.commit()
+    db.refresh(post)
+
+    return {
+        "message": "Land lease post created successfully.",
+        "post": serialize_lease_post(post, land),
+    }
+
+
+@router.put("/{post_id}")
+def update_lease_post(post_id: int, payload: LeasePostUpdateRequest, db: Session = Depends(get_db)):
+    ensure_landowner_user(db, payload.user_id)
+    post = ensure_owned_lease_post(db, payload.user_id, post_id)
+    land = ensure_owned_land(db, payload.user_id, payload.land_id)
+
+    cleaned_yield_details = normalize_text("Yield details", payload.yield_details, 3, 600)
+    cleaned_requirement_details = normalize_text(
+        "Requirement/price details", payload.requirement_details, 3, 600
+    )
+    cleaned_description = normalize_optional_text(payload.description, 2000)
+    cleaned_crops_per_year = normalize_crops_per_year(payload.crops_per_year)
+    cleaned_price_per_year = normalize_price_per_year(payload.price_per_year)
+
+    if safe_assigned_acreage(post) > float(land.acreage):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Assigned acreage exceeds selected land acreage. Choose a larger land.",
+        )
+
+    post.land_id = payload.land_id
+    post.yield_details = cleaned_yield_details
+    post.crops_per_year = cleaned_crops_per_year
+    post.requirement_details = cleaned_requirement_details
+    post.price_per_year = cleaned_price_per_year
+    post.description = cleaned_description
+
+    remaining = remaining_acreage(post, land)
+    if safe_assigned_acreage(post) <= 0:
+        post.status = "open"
+    elif remaining <= 0:
+        post.status = "fully_assigned"
+    else:
+        post.status = "partially_assigned"
+    post.updated_at = datetime.utcnow()
+
+    db.commit()
+    db.refresh(post)
+
+    return {
+        "message": "Lease post updated successfully.",
+        "post": serialize_lease_post(post, land),
+    }
+
+
+@router.delete("/{post_id}")
+def delete_lease_post(post_id: int, user_id: int, db: Session = Depends(get_db)):
+    ensure_landowner_user(db, user_id)
+    post = ensure_owned_lease_post(db, user_id, post_id)
+
+    db.delete(post)
+    db.commit()
+
+    return {"message": "Lease post deleted successfully."}
+
+
+@router.post("/{post_id}/applications/{application_id}/accept")
+def accept_application(
+    post_id: int,
+    application_id: int,
+    payload: LeaseApplicationAcceptRequest,
+    db: Session = Depends(get_db),
+):
+    ensure_landowner_user(db, payload.user_id)
+    post = ensure_owned_lease_post(db, payload.user_id, post_id)
+    land = ensure_owned_land(db, payload.user_id, post.land_id)
+
+    application = (
+        db.query(LeaseApplication)
+        .filter(
+            LeaseApplication.id == application_id,
+            LeaseApplication.lease_post_id == post_id,
+        )
+        .first()
+    )
+    if not application:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Application not found.")
+
+    if application.status == "accepted":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This application is already accepted.",
+        )
+    if application.status != "submitted":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Only submitted applications can be accepted.",
+        )
+
+    remaining = remaining_acreage(post, land)
+    if remaining <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="No acreage remaining to assign for this lease post.",
+        )
+
+    assigned = normalize_assigned_acreage(payload.assigned_acreage, remaining)
+
+    application.status = "accepted"
+    application.assigned_acreage = assigned
+    application.reviewed_at = datetime.utcnow()
+    application.updated_at = datetime.utcnow()
+
+    updated_assigned = safe_assigned_acreage(post) + assigned
+    post.assigned_acreage = min(float(land.acreage), updated_assigned)
+    post.status = "fully_assigned" if remaining_acreage(post, land) <= 0 else "partially_assigned"
+    post.updated_at = datetime.utcnow()
+
+    db.commit()
+    db.refresh(application)
+    db.refresh(post)
+
+    farmer = db.query(User).filter(User.id == application.farmer_user_id).first()
+    if not farmer:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Farmer user not found.")
+
+    return {
+        "message": "Application accepted successfully.",
+        "post": serialize_lease_post(post, land),
+        "application": serialize_application(application, farmer),
+    }
+
+
+================================================================================
+
+--- FILE: agriCapital_Connect\backend\services\ocr_service.py ---
+import pytesseract
+from PIL import Image
+
+def extract_text(image_path):
+    img = Image.open(image_path)
+    text = pytesseract.image_to_string(img)
+    return text
+
+================================================================================
+
+--- FILE: agriCapital_Connect\backend\models\land.py ---
+from datetime import datetime
+from sqlalchemy import Column, DateTime, Float, ForeignKey, Integer, String, Text
+
+from database.base import Base
+
+
+class Land(Base):
+    __tablename__ = "lands"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    location_name = Column(String(500), nullable=False)
+    acreage = Column(Float, nullable=False)
+    crop_type = Column(String(100), nullable=False)
+    other_crop = Column(String(255), nullable=True)
+    polygon_geojson = Column(Text, nullable=False)
+    document_path = Column(String(1000), nullable=False)
+    verification_status = Column(String(50), nullable=False, default="dummy_verified")
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+
+
+================================================================================
+
+--- FILE: agriCapital_Connect\backend\models\lease_application.py ---
+from datetime import datetime
+from sqlalchemy import Column, DateTime, Float, ForeignKey, Integer, String, Text
+
+from database.base import Base
+
+
+class LeaseApplication(Base):
+    __tablename__ = "lease_applications"
+
+    id = Column(Integer, primary_key=True, index=True)
+    lease_post_id = Column(Integer, ForeignKey("lease_posts.id", ondelete="CASCADE"), nullable=False, index=True)
+    farmer_user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    applicant_name = Column(String(200), nullable=False)
+    applicant_phone = Column(String(20), nullable=False)
+    applicant_email = Column(String(255), nullable=False)
+    message = Column(Text, nullable=False)
+    offered_price_per_year = Column(Float, nullable=True)
+    assigned_acreage = Column(Float, nullable=True)
+    status = Column(String(30), nullable=False, default="submitted")
+    reviewed_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+
+
+================================================================================
+
+--- FILE: agriCapital_Connect\backend\models\lease_post.py ---
+from datetime import datetime
+from sqlalchemy import Column, DateTime, Float, ForeignKey, Integer, String, Text
+
+from database.base import Base
+
+
+class LeasePost(Base):
+    __tablename__ = "lease_posts"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    land_id = Column(Integer, ForeignKey("lands.id", ondelete="CASCADE"), nullable=False, index=True)
+    yield_details = Column(Text, nullable=False)
+    crops_per_year = Column(Integer, nullable=False)
+    requirement_details = Column(Text, nullable=False)
+    price_per_year = Column(Float, nullable=True)
+    assigned_acreage = Column(Float, nullable=False, default=0.0)
+    description = Column(Text, nullable=True)
+    status = Column(String(30), nullable=False, default="open")
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+
+
+================================================================================
+
+--- FILE: agriCapital_Connect\backend\models\user.py ---
+from sqlalchemy import Boolean, Column, DateTime, Integer, String
+from database.base import Base
+from datetime import datetime
+
+class User(Base):
+    __tablename__ = "users"
+
+    id = Column(Integer, primary_key=True, index=True)
+    # Legacy columns kept for backward compatibility with existing schema.
+    name = Column(String, nullable=True)
+    password = Column(String, nullable=True)
+    role = Column(String, nullable=True)
+    username = Column(String(50), unique=True, index=True, nullable=False)
+    first_name = Column(String(100), nullable=False)
+    last_name = Column(String(100), nullable=False)
+    phone_number = Column(String(20), nullable=False)
+    email = Column(String(255), unique=True, index=True, nullable=False)
+    roles = Column(String, nullable=False)
+    is_verified = Column(Boolean, default=False, nullable=False)
+    otp_code = Column(String(6), nullable=True)
+    otp_expires_at = Column(DateTime, nullable=True)
+    failed_login_attempts = Column(Integer, default=0, nullable=False)
+    last_failed_login_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+================================================================================
+
+--------------------------------------------------------------------------------
+5. CLIENT-SIDE SESSION MANAGEMENT & VULNERABILITIES
+--------------------------------------------------------------------------------
+--- FILE: agriCapital_Connect\frontend\lib\session.ts ---
+export type AuthUser = {
+  id: number;
+  username: string;
+  first_name: string;
+  last_name: string;
+  phone_number: string;
+  email: string;
+  roles: string[];
+  is_verified: boolean;
+};
+
+const AUTH_USER_STORAGE_KEY = "agricapital_auth_user";
+export const AUTH_USER_CHANGED_EVENT = "agricapital-auth-changed";
+
+const notifyAuthUserChanged = (): void => {
+  if (typeof window === "undefined") {
+    return;
+  }
+  window.dispatchEvent(new Event(AUTH_USER_CHANGED_EVENT));
+};
+
+export const storeAuthUser = (user: AuthUser): void => {
+  if (typeof window === "undefined") {
+    return;
+  }
+  window.localStorage.setItem(AUTH_USER_STORAGE_KEY, JSON.stringify(user));
+  notifyAuthUserChanged();
+};
+
+export const readAuthUser = (): AuthUser | null => {
+  if (typeof window === "undefined") {
+    return null;
+  }
+
+  const raw = window.localStorage.getItem(AUTH_USER_STORAGE_KEY);
+  if (!raw) {
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(raw) as Partial<AuthUser>;
+    if (!Array.isArray(parsed.roles)) {
+      return null;
+    }
+    return {
+      id: Number(parsed.id ?? 0),
+      username: String(parsed.username ?? ""),
+      first_name: String(parsed.first_name ?? ""),
+      last_name: String(parsed.last_name ?? ""),
+      phone_number: String(parsed.phone_number ?? ""),
+      email: String(parsed.email ?? ""),
+      roles: parsed.roles.map((role) => String(role)),
+      is_verified: Boolean(parsed.is_verified),
+    };
+  } catch {
+    return null;
+  }
+};
+
+export const clearAuthUser = (): void => {
+  if (typeof window === "undefined") {
+    return;
+  }
+  window.localStorage.removeItem(AUTH_USER_STORAGE_KEY);
+  notifyAuthUserChanged();
+};
+
+export const hasRole = (user: AuthUser, role: "farmer" | "landowner" | "investor"): boolean =>
+  user.roles.includes(role);
+
+export const getDefaultDashboardRoute = (roles: string[]): string => {
+  if (roles.includes("farmer")) {
+    return "/dashboard/farmer";
+  }
+  if (roles.includes("landowner")) {
+    return "/dashboard/landowner";
+  }
+  return "/dashboard/investor";
+};
+
+
+[VULNERABILITY REPORT: CLIENT SESSION]
+Storage Vector: `window.localStorage.setItem('agricapital_auth_user', JSON.stringify(user))`
+Payload Example:
+    {"id": 14, "username": "farm_pro", "roles": ["farmer"], "is_verified": true}
+Execution Vulnerability:
+1. Client-side routing depends entirely on `roles` array.
+2. `hasRole(user, "landowner")` checks localStorage.
+3. User manually edits LocalStorage -> `roles: ["farmer", "landowner"]`.
+4. Client UI unlocks Landowner dashboard.
+Mitigation Fallback: Backend `ensure_landowner_user()` queries DB on every HTTP call, throwing 403 Forbidden. The client UI breaks (renders empty cards) but DB integrity holds.
+
+--------------------------------------------------------------------------------
+6. HARD LIMITS & SERVICE CONSTRAINTS
+--------------------------------------------------------------------------------
+[6.1] ReportLab PDF Generator Pipeline
+Endpoint: GET `/user/{user_id}/current-leases/{application_id}/agreement`
+Memory Profile: Generates PDF bytes directly into RAM via `io.BytesIO()`. Peak memory spikes observed if 100 concurrent users request PDFs.
+Constraint Failure:
+    `pdf.drawString(left_margin, y, line[:160])`
+    System forces a hard truncation at 160 characters per line. If a user enters a 200-character `applicant_name`, the legal draft drops the last 40 characters silently. No text wrapping engine implemented.
+
+[6.2] OCR Text Extraction Pipeline (STUB)
+Module: `backend/services/ocr_service.py`
+Status: Disconnected from main API router. 
+Constraint: Synchronous blocking call. When wired, will drastically reduce API throughput unless pushed to background worker (e.g., Celery).
+
+[6.3] Haversine Implementation
+Radius hardcoded to 6371.0 km.
+Centroid calculation assumes flat plane for small polygons: `sum(lat)/len`, `sum(lng)/len`. Valid for small agricultural lands, but warps significantly on large polygons spanning degrees.

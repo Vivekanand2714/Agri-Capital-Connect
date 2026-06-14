@@ -1,0 +1,179 @@
+<mxfile host="app.diagrams.net" modified="2026-03-17T16:42:00+05:30" agent="Codex" version="24.7.17">
+  <diagram id="agricapital-container" name="Container Architecture">
+    <mxGraphModel dx="1800" dy="1200" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1920" pageHeight="1080" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+
+        <mxCell id="title" value="AgriCapital Connect&#xa;Current-State Container Architecture" style="text;html=1;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;whiteSpace=wrap;fontSize=26;fontStyle=1;fontColor=#163020;" vertex="1" parent="1">
+          <mxGeometry x="20" y="20" width="520" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="subtitle" value="Derived from the implemented repository structure and aligned with the March 23, 2026 SRS." style="text;html=1;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;whiteSpace=wrap;fontSize=12;fontColor=#52796F;" vertex="1" parent="1">
+          <mxGeometry x="20" y="78" width="650" height="24" as="geometry" />
+        </mxCell>
+
+        <mxCell id="user" value="Landowner / Farmer / Investor&lt;br&gt;Web Browser" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#FFF4D6;strokeColor=#C48A00;strokeWidth=2;fontColor=#4A3300;fontStyle=1;shadow=1;" vertex="1" parent="1">
+          <mxGeometry x="1220" y="20" width="270" height="76" as="geometry" />
+        </mxCell>
+
+        <mxCell id="presentation_lane" value="Presentation Layer" style="swimlane;html=1;whiteSpace=wrap;rounded=1;arcSize=8;fillColor=#FFFFFF;strokeColor=#B9C8D6;strokeWidth=1.5;fontColor=#334E68;fontStyle=1;startSize=34;" vertex="1" parent="1">
+          <mxGeometry x="900" y="120" width="860" height="330" as="geometry" />
+        </mxCell>
+        <mxCell id="frontend_app" value="Next.js 16 + React 19&lt;br&gt;Frontend&lt;br&gt;App Router, Tailwind CSS,&lt;br&gt;Axios" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#EAF4EA;strokeColor=#2D6A4F;strokeWidth=2;fontColor=#163020;shadow=1;" vertex="1" parent="presentation_lane">
+          <mxGeometry x="255" y="28" width="350" height="92" as="geometry" />
+        </mxCell>
+        <mxCell id="auth_pages" value="Auth + Profile Pages&lt;br&gt;Register, OTP verify, login,&lt;br&gt;forgot password, profile" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#EAF4EA;strokeColor=#2D6A4F;strokeWidth=2;fontColor=#163020;shadow=1;" vertex="1" parent="presentation_lane">
+          <mxGeometry x="24" y="164" width="150" height="88" as="geometry" />
+        </mxCell>
+        <mxCell id="landowner_workspace" value="Landowner Workspace&lt;br&gt;My Lands, Post Lease,&lt;br&gt;Applications, Current Leases,&lt;br&gt;Agreement Download" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#EAF4EA;strokeColor=#2D6A4F;strokeWidth=2;fontColor=#163020;shadow=1;" vertex="1" parent="presentation_lane">
+          <mxGeometry x="195" y="150" width="165" height="110" as="geometry" />
+        </mxCell>
+        <mxCell id="farmer_workspace" value="Farmer Workspace&lt;br&gt;Lease Feed, Search,&lt;br&gt;Distance Sort, Apply for Lease,&lt;br&gt;Leaseholds" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#EAF4EA;strokeColor=#2D6A4F;strokeWidth=2;fontColor=#163020;shadow=1;" vertex="1" parent="presentation_lane">
+          <mxGeometry x="380" y="150" width="165" height="110" as="geometry" />
+        </mxCell>
+        <mxCell id="map_ui" value="Map UI Components&lt;br&gt;Leaflet + react-leaflet" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#EAF4EA;strokeColor=#2D6A4F;strokeWidth=2;fontColor=#163020;shadow=1;" vertex="1" parent="presentation_lane">
+          <mxGeometry x="565" y="164" width="135" height="88" as="geometry" />
+        </mxCell>
+        <mxCell id="session_store" value="Browser Session Store&lt;br&gt;localStorage-based auth&lt;br&gt;user state" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#F7FBFF;strokeColor=#8AA1B4;strokeWidth=1.5;fontColor=#334E68;shadow=1;" vertex="1" parent="presentation_lane">
+          <mxGeometry x="720" y="164" width="120" height="88" as="geometry" />
+        </mxCell>
+
+        <mxCell id="application_lane" value="Application Layer" style="swimlane;html=1;whiteSpace=wrap;rounded=1;arcSize=8;fillColor=#FFFFFF;strokeColor=#B9C8D6;strokeWidth=1.5;fontColor=#334E68;fontStyle=1;startSize=34;" vertex="1" parent="1">
+          <mxGeometry x="20" y="250" width="1020" height="450" as="geometry" />
+        </mxCell>
+        <mxCell id="api_monolith" value="FastAPI Monolith&lt;br&gt;Routing, CORS, schema bootstrap" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#EAF1FB;strokeColor=#355070;strokeWidth=2;fontColor=#12263A;shadow=1;" vertex="1" parent="application_lane">
+          <mxGeometry x="36" y="44" width="170" height="78" as="geometry" />
+        </mxCell>
+        <mxCell id="auth_router" value="Auth Router&lt;br&gt;OTP registration, login,&lt;br&gt;forgot-password, profile update" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#EAF1FB;strokeColor=#355070;strokeWidth=2;fontColor=#12263A;shadow=1;" vertex="1" parent="application_lane">
+          <mxGeometry x="36" y="194" width="170" height="92" as="geometry" />
+        </mxCell>
+        <mxCell id="lands_router" value="Lands Router&lt;br&gt;Land CRUD, GeoJSON polygon validation,&lt;br&gt;password confirmation, document upload" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#EAF1FB;strokeColor=#355070;strokeWidth=2;fontColor=#12263A;shadow=1;" vertex="1" parent="application_lane">
+          <mxGeometry x="232" y="182" width="210" height="116" as="geometry" />
+        </mxCell>
+        <mxCell id="lease_posts_router" value="Lease Posts Router&lt;br&gt;Lease feed, distance sorting,&lt;br&gt;acceptance workflow, PDF agreement" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#EAF1FB;strokeColor=#355070;strokeWidth=2;fontColor=#12263A;shadow=1;" vertex="1" parent="application_lane">
+          <mxGeometry x="560" y="182" width="220" height="116" as="geometry" />
+        </mxCell>
+        <mxCell id="lease_apps_router" value="Lease Applications Router&lt;br&gt;Farmer lease applications" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#EAF1FB;strokeColor=#355070;strokeWidth=2;fontColor=#12263A;shadow=1;" vertex="1" parent="application_lane">
+          <mxGeometry x="808" y="202" width="180" height="76" as="geometry" />
+        </mxCell>
+        <mxCell id="file_storage" value="Local File Storage&lt;br&gt;backend/uploads/land_documents" style="shape=folder;tabWidth=44;tabHeight=16;tabPosition=left;rounded=1;whiteSpace=wrap;html=1;fillColor=#FFF7F2;strokeColor=#BC6C25;strokeWidth=2;fontColor=#5C3B00;shadow=1;" vertex="1" parent="application_lane">
+          <mxGeometry x="160" y="332" width="225" height="86" as="geometry" />
+        </mxCell>
+        <mxCell id="orm_layer" value="SQLAlchemy ORM + Session Layer&lt;br&gt;User, Land, LeasePost,&lt;br&gt;LeaseApplication" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#EAF1FB;strokeColor=#355070;strokeWidth=2;fontColor=#12263A;shadow=1;" vertex="1" parent="application_lane">
+          <mxGeometry x="430" y="330" width="230" height="92" as="geometry" />
+        </mxCell>
+        <mxCell id="support_services" value="Supporting Services&lt;br&gt;ReportLab PDF generation&lt;br&gt;OCR helper service placeholder" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#EAF1FB;strokeColor=#355070;strokeWidth=2;fontColor=#12263A;shadow=1;" vertex="1" parent="application_lane">
+          <mxGeometry x="730" y="326" width="230" height="96" as="geometry" />
+        </mxCell>
+
+        <mxCell id="database" value="PostgreSQL Database&lt;br&gt;users&lt;br&gt;lands&lt;br&gt;lease_posts&lt;br&gt;lease_applications" style="shape=cylinder;whiteSpace=wrap;html=1;boundedLbl=1;size=15;fillColor=#FFF7F2;strokeColor=#BC6C25;strokeWidth=2;fontColor=#5C3B00;shadow=1;" vertex="1" parent="1">
+          <mxGeometry x="455" y="742" width="150" height="118" as="geometry" />
+        </mxCell>
+
+        <mxCell id="external_lane" value="External Services" style="swimlane;html=1;whiteSpace=wrap;rounded=1;arcSize=8;fillColor=#FFFFFF;strokeColor=#B9C8D6;strokeWidth=1.5;fontColor=#334E68;fontStyle=1;startSize=34;" vertex="1" parent="1">
+          <mxGeometry x="700" y="760" width="1020" height="230" as="geometry" />
+        </mxCell>
+        <mxCell id="ocr_runtime" value="Tesseract OCR Runtime&lt;br&gt;Available in service layer,&lt;br&gt;not yet wired end-to-end" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#F6F7FB;strokeColor=#6C757D;strokeWidth=1.5;dashed=1;dashPattern=8 4;fontColor=#2B2D42;shadow=1;" vertex="1" parent="external_lane">
+          <mxGeometry x="26" y="86" width="170" height="82" as="geometry" />
+        </mxCell>
+        <mxCell id="nominatim" value="Nominatim Search API&lt;br&gt;Location lookup for land creation" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#F6F7FB;strokeColor=#6C757D;strokeWidth=1.5;dashed=1;dashPattern=8 4;fontColor=#2B2D42;shadow=1;" vertex="1" parent="external_lane">
+          <mxGeometry x="410" y="88" width="190" height="78" as="geometry" />
+        </mxCell>
+        <mxCell id="geolocation" value="Browser Geolocation API&lt;br&gt;Used for distance-based lease sorting" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#F6F7FB;strokeColor=#6C757D;strokeWidth=1.5;dashed=1;dashPattern=8 4;fontColor=#2B2D42;shadow=1;" vertex="1" parent="external_lane">
+          <mxGeometry x="628" y="88" width="200" height="78" as="geometry" />
+        </mxCell>
+        <mxCell id="osm_tiles" value="OpenStreetMap Tile Service&lt;br&gt;Basemap rendering" style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#F6F7FB;strokeColor=#6C757D;strokeWidth=1.5;dashed=1;dashPattern=8 4;fontColor=#2B2D42;shadow=1;" vertex="1" parent="external_lane">
+          <mxGeometry x="850" y="88" width="150" height="78" as="geometry" />
+        </mxCell>
+
+        <mxCell id="scope_note" value="Scope Note&lt;br&gt;This draw.io view reflects the implemented current-state architecture.&lt;br&gt;SRS-planned sale/purchase, finance/ROI, and full OCR workflows are excluded here." style="rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#F7FBFF;strokeColor=#8AA1B4;strokeWidth=1.5;fontColor=#334E68;shadow=1;" vertex="1" parent="1">
+          <mxGeometry x="20" y="760" width="360" height="92" as="geometry" />
+        </mxCell>
+
+        <mxCell id="e_user_frontend" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#355070;strokeWidth=2;endArrow=classic;endFill=1;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" edge="1" parent="1" source="user" target="frontend_app">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+
+        <mxCell id="e_frontend_auth_pages" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#6C8AA6;strokeWidth=1.5;endArrow=classic;endFill=1;exitX=0.18;exitY=1;entryX=0.5;entryY=0;" edge="1" parent="1" source="frontend_app" target="auth_pages">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_frontend_landowner" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#6C8AA6;strokeWidth=1.5;endArrow=classic;endFill=1;exitX=0.38;exitY=1;entryX=0.5;entryY=0;" edge="1" parent="1" source="frontend_app" target="landowner_workspace">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_frontend_farmer" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#6C8AA6;strokeWidth=1.5;endArrow=classic;endFill=1;exitX=0.62;exitY=1;entryX=0.5;entryY=0;" edge="1" parent="1" source="frontend_app" target="farmer_workspace">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_frontend_map" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#6C8AA6;strokeWidth=1.5;endArrow=classic;endFill=1;exitX=0.82;exitY=1;entryX=0.5;entryY=0;" edge="1" parent="1" source="frontend_app" target="map_ui">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_frontend_session" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#6C8AA6;strokeWidth=1.5;endArrow=classic;endFill=1;exitX=0.95;exitY=1;entryX=0.5;entryY=0;" edge="1" parent="1" source="frontend_app" target="session_store">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+
+        <mxCell id="e_auth_to_router" value="REST/JSON" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#355070;strokeWidth=2;endArrow=classic;endFill=1;fontColor=#334E68;labelBackgroundColor=#FFFFFF;exitX=0;exitY=0.7;entryX=1;entryY=0.2;" edge="1" parent="1" source="auth_pages" target="auth_router">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_landowner_to_lands" value="REST/JSON +&#xa;multipart/form-data" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#355070;strokeWidth=2;endArrow=classic;endFill=1;fontColor=#334E68;labelBackgroundColor=#FFFFFF;exitX=0;exitY=0.7;entryX=1;entryY=0.25;" edge="1" parent="1" source="landowner_workspace" target="lands_router">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_landowner_to_lease_posts" value="REST/JSON + file download" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#355070;strokeWidth=2;endArrow=classic;endFill=1;fontColor=#334E68;labelBackgroundColor=#FFFFFF;exitX=0;exitY=0.78;entryX=1;entryY=0.25;" edge="1" parent="1" source="landowner_workspace" target="lease_posts_router">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_farmer_to_lease_posts" value="REST/JSON" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#355070;strokeWidth=2;endArrow=classic;endFill=1;fontColor=#334E68;labelBackgroundColor=#FFFFFF;exitX=0;exitY=0.72;entryX=1;entryY=0.45;" edge="1" parent="1" source="farmer_workspace" target="lease_posts_router">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_farmer_to_lease_apps" value="REST/JSON" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#355070;strokeWidth=2;endArrow=classic;endFill=1;fontColor=#334E68;labelBackgroundColor=#FFFFFF;exitX=0;exitY=0.8;entryX=1;entryY=0.45;" edge="1" parent="1" source="farmer_workspace" target="lease_apps_router">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+
+        <mxCell id="e_landowner_to_nominatim" value="Location search" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#355070;strokeWidth=1.8;endArrow=classic;endFill=1;fontColor=#334E68;labelBackgroundColor=#FFFFFF;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" edge="1" parent="1" source="landowner_workspace" target="nominatim">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_map_to_osm" value="Map tiles" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#355070;strokeWidth=1.8;endArrow=classic;endFill=1;fontColor=#334E68;labelBackgroundColor=#FFFFFF;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" edge="1" parent="1" source="map_ui" target="osm_tiles">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_farmer_to_geolocation" value="Get current coordinates" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#355070;strokeWidth=1.8;endArrow=classic;endFill=1;fontColor=#334E68;labelBackgroundColor=#FFFFFF;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" edge="1" parent="1" source="farmer_workspace" target="geolocation">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+
+        <mxCell id="e_api_auth" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#355070;strokeWidth=2;endArrow=classic;endFill=1;exitX=0.2;exitY=1;entryX=0.5;entryY=0;" edge="1" parent="1" source="api_monolith" target="auth_router">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_api_lands" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#355070;strokeWidth=2;endArrow=classic;endFill=1;exitX=0.4;exitY=1;entryX=0.5;entryY=0;" edge="1" parent="1" source="api_monolith" target="lands_router">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_api_lease_posts" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#355070;strokeWidth=2;endArrow=classic;endFill=1;exitX=0.7;exitY=1;entryX=0.5;entryY=0;" edge="1" parent="1" source="api_monolith" target="lease_posts_router">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_api_lease_apps" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#355070;strokeWidth=2;endArrow=classic;endFill=1;exitX=0.86;exitY=1;entryX=0.5;entryY=0;" edge="1" parent="1" source="api_monolith" target="lease_apps_router">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+
+        <mxCell id="e_auth_orm" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#355070;strokeWidth=2;endArrow=classic;endFill=1;exitX=1;exitY=0.85;entryX=0;entryY=0.35;" edge="1" parent="1" source="auth_router" target="orm_layer">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_lands_orm" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#355070;strokeWidth=2;endArrow=classic;endFill=1;exitX=0.9;exitY=1;entryX=0.15;entryY=0;" edge="1" parent="1" source="lands_router" target="orm_layer">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_lease_posts_orm" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#355070;strokeWidth=2;endArrow=classic;endFill=1;exitX=0.1;exitY=1;entryX=0.75;entryY=0;" edge="1" parent="1" source="lease_posts_router" target="orm_layer">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_lease_apps_orm" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#355070;strokeWidth=2;endArrow=classic;endFill=1;exitX=0.2;exitY=1;entryX=1;entryY=0.5;" edge="1" parent="1" source="lease_apps_router" target="orm_layer">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_orm_db" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#355070;strokeWidth=2;endArrow=classic;endFill=1;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" edge="1" parent="1" source="orm_layer" target="database">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_lands_files" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#355070;strokeWidth=2;endArrow=classic;endFill=1;exitX=0.4;exitY=1;entryX=0.7;entryY=0;" edge="1" parent="1" source="lands_router" target="file_storage">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_lease_posts_services" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#355070;strokeWidth=2;endArrow=classic;endFill=1;exitX=0.75;exitY=1;entryX=0.25;entryY=0;" edge="1" parent="1" source="lease_posts_router" target="support_services">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_services_ocr" value="optional future verification" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#6C757D;strokeWidth=1.8;dashed=1;dashPattern=8 4;endArrow=classic;endFill=1;fontColor=#334E68;labelBackgroundColor=#FFFFFF;exitX=0.2;exitY=1;entryX=0.5;entryY=0;" edge="1" parent="1" source="support_services" target="ocr_runtime">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>
